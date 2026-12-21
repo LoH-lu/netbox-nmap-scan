@@ -220,18 +220,52 @@ def get_active_prefixes(
                 interval_hours = int(per_val)
 
         tenant_name = p.tenant.name if getattr(p, "tenant", None) else "N/A"
-        vrf_name = p.vrf.name if getattr(p, "vrf", None) else "N/A"
+        vrf = getattr(p, "vrf", None)
+        vrf_name = vrf.name if vrf else "N/A"
+        vrf_id = str(getattr(vrf, "id", "N/A")) if vrf else "N/A"
         active.append(
             {
                 "prefix": p.prefix,
                 "tenant": tenant_name,
                 "vrf": vrf_name,
+                "vrf_id": vrf_id,
                 "interval_hours": int(interval_hours),
             }
         )
 
     logger.info("Active prefixes eligible for scan: %d", len(active))
     return active
+
+
+def _filter_prefix_folder_collisions(
+    prefixes: List[Dict[str, str]],
+) -> Tuple[List[Dict[str, str]], set[str]]:
+    """Exclude distinct prefix/VRF identities that map to the same state folder."""
+    folder_identities: Dict[str, tuple[str, str]] = {}
+    collision_folders: set[str] = set()
+
+    for prefix_info in prefixes:
+        folder_name = sanitize_prefix_folder_name(prefix_info["prefix"], prefix_info["vrf"])
+        identity = (prefix_info["prefix"], str(prefix_info.get("vrf_id", prefix_info["vrf"])))
+        previous_identity = folder_identities.get(folder_name)
+        if previous_identity is not None and previous_identity != identity:
+            collision_folders.add(folder_name)
+        else:
+            folder_identities.setdefault(folder_name, identity)
+
+    for folder_name in sorted(collision_folders):
+        logger.error(
+            "Skipping ambiguous prefix state folder %s; distinct prefix/VRF identities map to it",
+            folder_name,
+        )
+
+    safe_prefixes = [
+        prefix_info
+        for prefix_info in prefixes
+        if sanitize_prefix_folder_name(prefix_info["prefix"], prefix_info["vrf"])
+        not in collision_folders
+    ]
+    return safe_prefixes, collision_folders
 
 
 def write_prefix_info(prefix_dir: str, prefix: str, interval_hours: int) -> None:
@@ -352,8 +386,9 @@ def cleanup_prefix_folder(prefix_dir: str, keep_last: int) -> tuple[int, int]:
     return deleted_scans, deleted_ipam
 
 
-def cleanup_all_prefix_folders(keep_last: int) -> None:
-    """Run cleanup across all prefix folders."""
+def cleanup_all_prefix_folders(keep_last: int, skip_folders: set[str] | None = None) -> None:
+    """Run cleanup across all prefix folders except ambiguous state directories."""
+    skip_folders = skip_folders or set()
     try:
         entries = [os.path.join(PREFIXES_DIR, d) for d in os.listdir(PREFIXES_DIR)]
     except FileNotFoundError:
@@ -364,6 +399,9 @@ def cleanup_all_prefix_folders(keep_last: int) -> None:
 
     for d in entries:
         if not os.path.isdir(d):
+            continue
+        if os.path.basename(d) in skip_folders:
+            logger.warning("Skipping cleanup for ambiguous prefix state folder %s", d)
             continue
         ds, di = cleanup_prefix_folder(d, keep_last=keep_last)
         total_scan_deleted += ds
@@ -556,9 +594,10 @@ def main() -> None:
                     use_scanrm_cf=use_scanrm_cf,
                     default_scan_interval_hours=scan_interval_hours,
                 )
+                prefixes, collision_folders = _filter_prefix_folder_collisions(prefixes)
 
                 precreate_prefix_folders(prefixes)
-                cleanup_all_prefix_folders(keep_last)
+                cleanup_all_prefix_folders(keep_last, skip_folders=collision_folders)
 
                 futures = []
                 scheduled_count = 0

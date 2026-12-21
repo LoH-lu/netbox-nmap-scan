@@ -2,7 +2,7 @@
 
 NetBox Nmap Scan is a long-running scheduler that discovers hosts in eligible NetBox prefixes and updates their IP address records. It scans prefixes only when their next scan is due, keeps per-prefix scan history, and imports the latest results back into NetBox.
 
-> **Before the first run:** A prefix with no scan history is immediately due, and there is no dry-run mode. The first cycle can scan every eligible active prefix and write discovered addresses to NetBox. Review the active prefixes, apply `Disable Automatic Scanning` or the enabled `scanrm` exclusions, confirm the NetBox write permissions, and scan only authorized ranges before starting. For a cautious rollout, leave only a small test prefix eligible and set `scan_max_workers = 1`.
+> **Before the first run:** A prefix with no scan history is immediately due, and there is no dry-run mode. The first cycle can scan every eligible active prefix and write discovered addresses to NetBox. Review the active prefixes, apply `Disable Automatic Scanning` or the enabled `scanrm` exclusions, confirm the NetBox write permissions, and scan only authorized ranges before starting. Exclusions apply to individual prefix records: if an eligible aggregate overlaps an excluded child prefix, the aggregate can still scan that address range. Exclude or adjust the aggregate too. For a cautious rollout, leave only a small test prefix eligible and set `scan_max_workers = 1`.
 
 ## Quick start
 
