@@ -232,7 +232,7 @@ def _lookup_vrf(netbox: pynetbox.api, vrf_name: str) -> Optional[Dict[str, str]]
         return {"id": vrf.id}
     except Exception:
         logger.error("Error looking up VRF %s", vrf_name, exc_info=True)
-        return None
+        raise
 
 
 def _lookup_existing_ip(netbox: pynetbox.api, address: str, vrf: Optional[Dict[str, str]]) -> Optional[object]:
@@ -241,7 +241,7 @@ def _lookup_existing_ip(netbox: pynetbox.api, address: str, vrf: Optional[Dict[s
         return netbox.ipam.ip_addresses.get(address=address, vrf_id=vrf["id"] if vrf else None)
     except Exception:
         logger.error("Error querying existing address %s", address, exc_info=True)
-        return None
+        raise
 
 
 def _update_existing_address(
