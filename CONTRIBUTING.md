@@ -34,6 +34,16 @@ To set up the project locally for development:
 3. **Set up in NetBox:**
    Follow the installation instructions in the `README.md` to integrate the plugin into your local NetBox instance.
 
+## Running Tests
+
+Run the complete offline unit-test suite from the project root:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Tests use temporary files and mocked Nmap/NetBox boundaries; they do not scan networks or contact a NetBox instance.
+
 ## Code Style
 
 Please follow these conventions:

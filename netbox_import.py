@@ -87,10 +87,10 @@ def _slugify(value: str) -> str:
     implementation intentionally simple to avoid extra dependencies.
 
     Args:
-        value: Raw tag name (e.g. ``"Disable Automatic Scanning"``).
+        value: Raw tag name (e.g. ``"Server Room"``).
 
     Returns:
-        Slug string (e.g. ``"disable-automatic-scanning"``).
+        Slug string (e.g. ``"server-room"``).
     """
     s = value.strip().lower()
     out: List[str] = []
