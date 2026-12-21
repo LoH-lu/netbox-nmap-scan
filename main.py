@@ -187,19 +187,67 @@ def _parse_interval_hours(value) -> int | None:
         return None
 
 
+def _folder_collision_key(folder_name: str) -> str:
+    """Normalize a state-folder name for case-insensitive collision checks."""
+    return os.path.normcase(folder_name).casefold()
+
+
+def _find_prefix_folder_collisions(prefix_records: List[object]) -> set[str]:
+    """Find folder keys shared by distinct prefix/VRF identities."""
+    folder_identities: Dict[str, tuple[str, str]] = {}
+    folder_names: Dict[str, set[str]] = {}
+    collision_keys: set[str] = set()
+
+    for record in prefix_records:
+        prefix = record.prefix
+        vrf = getattr(record, "vrf", None)
+        vrf_name = vrf.name if vrf else "N/A"
+        vrf_value = getattr(vrf, "id", None) if vrf else None
+        vrf_id = str(vrf_value if vrf_value is not None else vrf_name)
+        folder_name = sanitize_prefix_folder_name(prefix, vrf_name)
+        key = _folder_collision_key(folder_name)
+        identity = (prefix, vrf_id)
+        previous_identity = folder_identities.get(key)
+        if previous_identity is not None and previous_identity != identity:
+            collision_keys.add(key)
+        else:
+            folder_identities.setdefault(key, identity)
+        folder_names.setdefault(key, set()).add(folder_name)
+
+    for key in sorted(collision_keys):
+        logger.error(
+            "Skipping ambiguous prefix state folder(s) %s; distinct prefix/VRF identities map to the same normalized path",
+            ", ".join(sorted(folder_names[key])),
+        )
+
+    return collision_keys
+
+
 def get_active_prefixes(
     netbox_instance,
     *,
     per_prefix_scan_interval: bool,
     use_scanrm_cf: bool,
     default_scan_interval_hours: int,
+    collision_folders: set[str] | None = None,
 ) -> List[Dict[str, str]]:
-    """Retrieve prefixes eligible for scanning."""
+    """Retrieve eligible prefixes, excluding all ambiguous state-folder paths."""
     logger.info("Retrieving prefixes from Netbox")
     prefixes = netbox_export.get_ipam_prefixes(netbox_instance)
+    collisions = _find_prefix_folder_collisions(prefixes)
+    if collision_folders is not None:
+        collision_folders.update(collisions)
 
     active: List[Dict[str, str]] = []
     for p in prefixes:
+        vrf = getattr(p, "vrf", None)
+        vrf_name = vrf.name if vrf else "N/A"
+        vrf_value = getattr(vrf, "id", None) if vrf else None
+        vrf_id = str(vrf_value if vrf_value is not None else vrf_name)
+        folder_key = _folder_collision_key(sanitize_prefix_folder_name(p.prefix, vrf_name))
+        if folder_key in collisions:
+            continue
+
         status_value = p.status.value if getattr(p, "status", None) else "N/A"
         if status_value != "active":
             continue
@@ -220,9 +268,6 @@ def get_active_prefixes(
                 interval_hours = int(per_val)
 
         tenant_name = p.tenant.name if getattr(p, "tenant", None) else "N/A"
-        vrf = getattr(p, "vrf", None)
-        vrf_name = vrf.name if vrf else "N/A"
-        vrf_id = str(getattr(vrf, "id", "N/A")) if vrf else "N/A"
         active.append(
             {
                 "prefix": p.prefix,
@@ -235,37 +280,6 @@ def get_active_prefixes(
 
     logger.info("Active prefixes eligible for scan: %d", len(active))
     return active
-
-
-def _filter_prefix_folder_collisions(
-    prefixes: List[Dict[str, str]],
-) -> Tuple[List[Dict[str, str]], set[str]]:
-    """Exclude distinct prefix/VRF identities that map to the same state folder."""
-    folder_identities: Dict[str, tuple[str, str]] = {}
-    collision_folders: set[str] = set()
-
-    for prefix_info in prefixes:
-        folder_name = sanitize_prefix_folder_name(prefix_info["prefix"], prefix_info["vrf"])
-        identity = (prefix_info["prefix"], str(prefix_info.get("vrf_id", prefix_info["vrf"])))
-        previous_identity = folder_identities.get(folder_name)
-        if previous_identity is not None and previous_identity != identity:
-            collision_folders.add(folder_name)
-        else:
-            folder_identities.setdefault(folder_name, identity)
-
-    for folder_name in sorted(collision_folders):
-        logger.error(
-            "Skipping ambiguous prefix state folder %s; distinct prefix/VRF identities map to it",
-            folder_name,
-        )
-
-    safe_prefixes = [
-        prefix_info
-        for prefix_info in prefixes
-        if sanitize_prefix_folder_name(prefix_info["prefix"], prefix_info["vrf"])
-        not in collision_folders
-    ]
-    return safe_prefixes, collision_folders
 
 
 def write_prefix_info(prefix_dir: str, prefix: str, interval_hours: int) -> None:
@@ -388,7 +402,7 @@ def cleanup_prefix_folder(prefix_dir: str, keep_last: int) -> tuple[int, int]:
 
 def cleanup_all_prefix_folders(keep_last: int, skip_folders: set[str] | None = None) -> None:
     """Run cleanup across all prefix folders except ambiguous state directories."""
-    skip_folders = skip_folders or set()
+    skip_folder_keys = {_folder_collision_key(folder) for folder in (skip_folders or set())}
     try:
         entries = [os.path.join(PREFIXES_DIR, d) for d in os.listdir(PREFIXES_DIR)]
     except FileNotFoundError:
@@ -400,7 +414,7 @@ def cleanup_all_prefix_folders(keep_last: int, skip_folders: set[str] | None = N
     for d in entries:
         if not os.path.isdir(d):
             continue
-        if os.path.basename(d) in skip_folders:
+        if _folder_collision_key(os.path.basename(d)) in skip_folder_keys:
             logger.warning("Skipping cleanup for ambiguous prefix state folder %s", d)
             continue
         ds, di = cleanup_prefix_folder(d, keep_last=keep_last)
@@ -588,13 +602,14 @@ def main() -> None:
                 netbox_instance = netbox_connection.connect_to_netbox(url, token)
                 logger.info("Connected to Netbox")
 
+                collision_folders: set[str] = set()
                 prefixes = get_active_prefixes(
                     netbox_instance,
                     per_prefix_scan_interval=per_prefix_scan_interval,
                     use_scanrm_cf=use_scanrm_cf,
                     default_scan_interval_hours=scan_interval_hours,
+                    collision_folders=collision_folders,
                 )
-                prefixes, collision_folders = _filter_prefix_folder_collisions(prefixes)
 
                 precreate_prefix_folders(prefixes)
                 cleanup_all_prefix_folders(keep_last, skip_folders=collision_folders)
