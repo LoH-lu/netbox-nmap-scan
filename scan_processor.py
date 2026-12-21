@@ -1,262 +1,144 @@
 #!/usr/bin/env python3
-"""
-Network Scan Results Processor.
+"""scan_processor.py
 
-This script processes network scan results stored in CSV files, comparing the latest
-scan with previous results to track deprecated addresses. It includes comprehensive
-logging and error handling for reliable operation.
+Per-prefix scan result processor.
 
-The script:
-1. Finds the latest CSV files in a specified directory
-2. Reads and processes the scan results
-3. Marks addresses as deprecated if they're missing from the latest scan
-4. Outputs the combined results to a new CSV file
+This module converts raw scan outputs (``nmap_results_*.csv``) into a NetBox-ready
+``ipam_addresses.csv`` suitable for import by :mod:`netbox_import`.
+
+Conceptually, the processor keeps NetBox in sync with scan observations using two states:
+
+- **active**: an IP that is present in the latest scan
+- **deprecated**: an IP that was present in the previous scan but is missing now
+
+This is intentionally conservative:
+- It never marks an IP as deprecated based on *one* missing scan if there is no prior scan.
+- It always includes all active IPs from the latest scan.
+
+Input files
+-----------
+The processor looks for CSV files matching::
+
+    nmap_results_<timestamp>.csv
+
+It uses the two newest files (latest and previous) per prefix folder.
+
+Output file
+-----------
+A single CSV is written (overwritten) at the provided output path.
+Columns are fixed and case-sensitive because NetBox import relies on them:
+
+    address, dns_name, status, scantime, tags, tenant, VRF
+
+Logging
+-------
+Library code; uses ``logging.getLogger(__name__)`` and inherits handlers from the scheduler.
 """
+
+from __future__ import annotations
 
 import csv
-import os
+import ipaddress
 import logging
-from datetime import datetime
+import os
 from typing import Dict, List
-import sys
 
-# Script configuration
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-LOG_DIR = os.path.join(SCRIPT_DIR, 'logs')
-RESULTS_DIR = os.path.join(SCRIPT_DIR, 'results')
-CSV_FIELDNAMES = ['address', 'dns_name', 'status', 'scantime', 'tags', 'tenant', 'VRF']
+CSV_FIELDNAMES = ["address", "dns_name", "status", "scantime", "tags", "tenant", "VRF"]
 
-# Ensure required directories exist
-for directory in (LOG_DIR, RESULTS_DIR):
-    os.makedirs(directory, exist_ok=True)
+logger = logging.getLogger(__name__)
 
-def setup_logging() -> logging.Logger:
-    """
-    Configure logging with both file and console handlers.
-    
-    Returns:
-        logging.Logger: Configured logger instance
-    """
-    logger = logging.getLogger(__name__)
-    logger.setLevel(logging.DEBUG)
 
-    # Create formatters
-    file_formatter = logging.Formatter(
-        '%(asctime)s - %(levelname)s - [%(filename)s:%(lineno)d] - %(message)s'
-    )
-    console_formatter = logging.Formatter(
-        '%(asctime)s - %(levelname)s - %(message)s'
-    )
+def _latest_scan_files(folder: str) -> List[str]:
+    """Return the two newest scan filenames in a folder (newest first)."""
+    files = [f for f in os.listdir(folder) if f.startswith("nmap_results_") and f.endswith(".csv")]
+    files.sort(reverse=True)
+    return files[:2]
 
-    # Create file handlers
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    debug_handler = logging.FileHandler(
-        os.path.join(LOG_DIR, f'scan_processor_debug_{timestamp}.log')
-    )
-    debug_handler.setLevel(logging.DEBUG)
-    debug_handler.setFormatter(file_formatter)
 
-    error_handler = logging.FileHandler(
-        os.path.join(LOG_DIR, f'scan_processor_error_{timestamp}.log')
-    )
-    error_handler.setLevel(logging.ERROR)
-    error_handler.setFormatter(file_formatter)
+def _read_rows(path: str) -> Dict[str, Dict[str, str]]:
+    """Read a scan CSV into a dict keyed by (ip, vrf).
 
-    # Create console handler
-    console_handler = logging.StreamHandler()
-    console_handler.setLevel(logging.INFO)
-    console_handler.setFormatter(console_formatter)
-
-    # Add handlers to logger
-    logger.addHandler(debug_handler)
-    logger.addHandler(error_handler)
-    logger.addHandler(console_handler)
-
-    return logger
-
-def get_file_path(dir_path: str, date_time: datetime) -> str:
-    """
-    Generate a file path based on the directory and date.
+    The key format is ``"<ip>__<vrf>"`` so the same IP can exist in multiple VRFs without collision.
 
     Args:
-        dir_path: The directory where the file will be located
-        date_time: The date to be included in the file name
+        path: CSV file path.
 
     Returns:
-        The full file path
+        Mapping key -> raw CSV row dict.
     """
-    return os.path.join(
-        SCRIPT_DIR,
-        dir_path,
-        f'nmap_results_{date_time.strftime("%Y-%m-%d_%H-%M-%S")}.csv'
-    )
+    data: Dict[str, Dict[str, str]] = {}
+    with open(path, "r", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            ip = row["address"].split("/")[0]
+            vrf = row.get("VRF", "N/A") or "N/A"
+            data[f"{ip}__{vrf}"] = row
+    return data
 
-def get_latest_files(dir_path: str, num_files: int = 2) -> List[str]:
-    """
-    Get the list of CSV files in a directory and sort them by modification time.
+
+def process_scan_results_in_dir(results_dir: str, output_file: str) -> None:
+    """Merge the latest and previous scan results into a NetBox import CSV.
 
     Args:
-        dir_path: The directory to search for CSV files
-        num_files: The number of latest files to retrieve
+        results_dir: Prefix folder containing ``nmap_results_*.csv`` files.
+        output_file: Destination path for the generated ``ipam_addresses.csv``.
 
-    Returns:
-        List of latest CSV file names
-        
+    Output rules:
+        - Include ALL IPs from the latest scan with status ``active``.
+        - Include ONLY IPs that existed in the previous scan but are missing now with status ``deprecated``.
+
     Raises:
-        FileNotFoundError: If the directory doesn't exist
-        ValueError: If no CSV files are found in the directory
+        ValueError: If no scan files exist in ``results_dir``.
+        OSError: If scan files cannot be read or the output cannot be written.
     """
-    logger = logging.getLogger(__name__)
-    full_directory = os.path.join(SCRIPT_DIR, dir_path)
+    scans = _latest_scan_files(results_dir)
+    if not scans:
+        raise ValueError(f"No scan files found in {results_dir}")
 
-    logger.debug(f"Searching for CSV files in: {full_directory}")
+    latest = _read_rows(os.path.join(results_dir, scans[0]))
+    previous = _read_rows(os.path.join(results_dir, scans[1])) if len(scans) > 1 else {}
 
-    try:
-        files = [f for f in os.listdir(full_directory) if f.endswith('.csv')]
+    merged: Dict[str, Dict[str, str]] = {}
 
-        if not files:
-            logger.error(f"No CSV files found in {full_directory}")
-            raise ValueError(f"No CSV files found in {full_directory}")
+    # 1) Latest scan -> active
+    for k, r in latest.items():
+        merged[k] = {
+            "address": r["address"],
+            "dns_name": r.get("dns_name", ""),
+            "status": "active",
+            "scantime": r.get("scantime", ""),
+            "tags": r.get("tags", "autoscan"),
+            "tenant": r.get("tenant", "N/A"),
+            "VRF": r.get("VRF", "N/A"),
+        }
 
-        files.sort(
-            key=lambda x: os.path.getmtime(os.path.join(full_directory, x)),
-            reverse=True
-        )
+    # 2) Previous scan entries missing in latest -> deprecated
+    for k, r in previous.items():
+        if k not in latest:
+            merged[k] = {
+                "address": r["address"],
+                "dns_name": r.get("dns_name", ""),
+                "status": "deprecated",
+                "scantime": r.get("scantime", ""),
+                "tags": r.get("tags", "autoscan"),
+                "tenant": r.get("tenant", "N/A"),
+                "VRF": r.get("VRF", "N/A"),
+            }
 
-        selected_files = files[:num_files]
-        logger.info(f"Found {len(selected_files)} latest CSV files")
-        logger.debug(f"Selected files: {selected_files}")
+    rows = list(merged.values())
+    # Sort by IP address to produce stable diffs and human-friendly output.
+    rows.sort(key=lambda r: ipaddress.ip_address(r["address"].split("/")[0]))
 
-        return selected_files
+    os.makedirs(os.path.dirname(output_file) or ".", exist_ok=True)
+    with open(output_file, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES)
+        writer.writeheader()
+        writer.writerows(rows)
 
-    except FileNotFoundError:
-        logger.error(f"Directory not found: {full_directory}")
-        raise
-
-def read_csv(file_path: str) -> Dict[str, Dict[str, str]]:
-    """
-    Read a CSV file and return a dictionary with address_vrf combinations as keys.
-
-    Args:
-        file_path: The path to the CSV file
-
-    Returns:
-        Dictionary with address_vrf combinations as keys and corresponding row data as values
-        
-    Raises:
-        FileNotFoundError: If the file doesn't exist
-        csv.Error: If there's an error reading the CSV file
-    """
-    logger = logging.getLogger(__name__)
-    logger.info(f"Reading CSV file: {file_path}")
-
-    data = {}
-    try:
-        with open(file_path, 'r', encoding='utf-8') as file:
-            reader = csv.DictReader(file)
-            for row in reader:
-                # Create composite key using address and VRF
-                address = row['address']
-                vrf = row['VRF']
-                composite_key = f"{address}_{vrf}"
-                data[composite_key] = row
-                logger.debug(f"Processed row for address: {address} in VRF: {vrf}")
-
-        logger.info(f"Successfully read {len(data)} records from {file_path}")
-        return data
-
-    except FileNotFoundError:
-        logger.error(f"File not found: {file_path}")
-        raise
-    except csv.Error as exc:
-        logger.error(f"Error reading CSV file {file_path}: {str(exc)}")
-        raise
-
-def write_csv(data: Dict[str, Dict[str, str]], file_path: str) -> None:
-    """
-    Write data to a new CSV file.
-
-    Args:
-        data: Dictionary containing row data with addresses as keys
-        file_path: The path to the output CSV file
-        
-    Raises:
-        PermissionError: If writing to the file is not permitted
-        csv.Error: If there's an error writing the CSV file
-    """
-    logger = logging.getLogger(__name__)
-    logger.info(f"Writing data to CSV file: {file_path}")
-
-    try:
-        with open(file_path, 'w', newline='', encoding='utf-8') as file:
-            writer = csv.DictWriter(file, fieldnames=CSV_FIELDNAMES)
-            writer.writeheader()
-
-            for row in data.values():
-                writer.writerow(row)
-                logger.debug(f"Wrote row for address: {row['address']}")
-
-        logger.info(f"Successfully wrote {len(data)} records to {file_path}")
-
-    except PermissionError:
-        logger.error(f"Permission denied writing to file: {file_path}")
-        raise
-    except csv.Error as exc:
-        logger.error(f"Error writing CSV file {file_path}: {str(exc)}")
-        raise
-
-def process_scan_results() -> None:
-    """
-    Main function to process network scan results.
-    
-    Coordinates the reading of input files, processing of data, and writing of results.
-    """
-    logger = logging.getLogger(__name__)
-    logger.info("Starting scan results processing")
-
-    try:
-        # Get the latest file paths
-        latest_files = get_latest_files(RESULTS_DIR)
-        file_paths = [
-            get_file_path(
-                RESULTS_DIR,
-                datetime.strptime(file_name[13:32], "%Y-%m-%d_%H-%M-%S")
-            ) for file_name in latest_files
-        ]
-
-        # Read data from the latest file
-        data = read_csv(file_paths[0])
-
-        # Process older file if available
-        if len(file_paths) == 2:
-            logger.info("Processing older file to identify deprecated addresses")
-            older_data = read_csv(file_paths[1])
-
-            # Check for deprecated addresses
-            deprecated_count = 0
-            for address, older_row in older_data.items():
-                if address not in data:
-                    older_row['status'] = 'deprecated'
-                    data[address] = older_row
-                    deprecated_count += 1
-                    logger.debug(f"Marked address as deprecated: {address}")
-
-            logger.info(f"Found {deprecated_count} deprecated addresses")
-
-        # Write the updated data
-        output_file_path = os.path.join(SCRIPT_DIR, 'ipam_addresses.csv')
-        write_csv(data, output_file_path)
-
-        logger.info(f"Processing completed. Output file: {output_file_path}")
-
-    except Exception:
-        logger.error("Fatal error during processing", exc_info=True)
-        sys.exit(1)
-
-def main() -> None:
-    """Main entry point of the script."""
-    logger = setup_logging()
-    process_scan_results()
-
-if __name__ == "__main__":
-    main()
+    logger.debug(
+        "Processed %s -> %s (latest=%s, previous=%s, rows=%d)",
+        results_dir,
+        output_file,
+        scans[0],
+        scans[1] if len(scans) > 1 else "N/A",
+        len(rows),
+    )

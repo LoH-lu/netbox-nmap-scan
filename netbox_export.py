@@ -1,217 +1,183 @@
 #!/usr/bin/env python3
+"""netbox_export.py
+
+Export IPAM prefixes from NetBox to a CSV file.
+
+This module supports two usage patterns:
+
+1) Library usage (imported)
+   - Call :func:`get_ipam_prefixes` with an existing ``pynetbox.api`` instance.
+   - Call :func:`write_to_csv` to serialize the returned prefix objects to CSV.
+
+2) Script usage (executed directly)
+   - Reads NetBox credentials from ``var.ini`` in the same folder as this script.
+   - Establishes a NetBox connection (via :mod:`netbox_connection`).
+   - Writes ``ipam_prefixes.csv`` next to this script.
+
+Output format
+-------------
+The CSV contains one row per prefix with the following columns:
+
+- Prefix: CIDR string (e.g. ``10.0.0.0/24``)
+- VRF: VRF name or ``N/A``
+- Status: NetBox status value (e.g. ``active``) or ``N/A``
+- Tags: Comma-separated list of tag names
+- Tenant: Tenant name or ``N/A``
+
+Logging
+-------
+- When run as a script, logging is configured via :func:`logging_utils.configure_logging`
+  using the optional ``[logging]`` section in ``var.ini``.
+- When imported, this module does not configure handlers; it uses the logger created by
+  the caller's logging configuration.
+
+Configuration file (var.ini)
+----------------------------
+Expected structure::
+
+    [credentials]
+    url = https://netbox.example.org
+    token = <API_TOKEN>
+
 """
-Netbox IPAM Prefixes Export Script.
 
-This script exports IPAM prefixes from a Netbox instance to a CSV file.
-It includes comprehensive logging and error handling to ensure reliable operation.
+from __future__ import annotations
 
-Requirements:
-    - pynetbox
-    - configparser
-"""
-
-import csv
-import os
-import logging
-import sys
-from typing import List, Optional
 import configparser
-from datetime import datetime
+import csv
+import logging
+import os
+import sys
+from typing import List, Sequence, Tuple
+
 import pynetbox
+
 import netbox_connection
 
-# Script configuration
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-LOG_DIR = os.path.join(SCRIPT_DIR, 'logs')
-CSV_HEADERS = ['Prefix', 'VRF', 'Status', 'Tags', 'Tenant']
+logger = logging.getLogger(__name__)
 
-# Ensure log directory exists
-os.makedirs(LOG_DIR, exist_ok=True)
+CSV_HEADERS = ["Prefix", "VRF", "Status", "Tags", "Tenant"]
 
-def setup_logging() -> logging.Logger:
-    """
-    Configure logging with both file and console handlers.
-    
-    Returns:
-        logging.Logger: Configured logger instance
-    """
-    # Create logger
-    logger = logging.getLogger(__name__)
-    logger.setLevel(logging.DEBUG)
 
-    # Create formatters
-    file_formatter = logging.Formatter(
-        '%(asctime)s - %(levelname)s - [%(filename)s:%(lineno)d] - %(message)s'
-    )
-    console_formatter = logging.Formatter(
-        '%(asctime)s - %(levelname)s - %(message)s'
-    )
+def load_config() -> Tuple[str, str]:
+    """Load NetBox URL and token from ``var.ini``.
 
-    # Create file handlers
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    debug_handler = logging.FileHandler(
-        os.path.join(LOG_DIR, f'netbox_export_debug_{timestamp}.log')
-    )
-    debug_handler.setLevel(logging.DEBUG)
-    debug_handler.setFormatter(file_formatter)
-
-    error_handler = logging.FileHandler(
-        os.path.join(LOG_DIR, f'netbox_export_error_{timestamp}.log')
-    )
-    error_handler.setLevel(logging.ERROR)
-    error_handler.setFormatter(file_formatter)
-
-    # Create console handler
-    console_handler = logging.StreamHandler()
-    console_handler.setLevel(logging.INFO)
-    console_handler.setFormatter(console_formatter)
-
-    # Add handlers to logger
-    logger.addHandler(debug_handler)
-    logger.addHandler(error_handler)
-    logger.addHandler(console_handler)
-
-    return logger
-
-def get_ipam_prefixes(
-    netbox_instance: pynetbox.api
-) -> Optional[List[pynetbox.models.ipam.Prefixes]]:
-    """
-    Retrieve all IPAM prefixes from Netbox.
-
-    Args:
-        netbox_instance: The Netbox API object
+    The function reads a local ``var.ini`` stored in the same directory as this script.
 
     Returns:
-        Optional[List[pynetbox.models.ipam.Prefixes]]: List of IPAM prefixes or None if error
+        A tuple ``(url, token)``.
 
     Raises:
-        Exception: If there's an error retrieving prefixes
+        RuntimeError: If the file is missing/unreadable or required keys are absent.
     """
-    logger = logging.getLogger(__name__)
-    logger.info("Retrieving IPAM prefixes from Netbox")
+    config_path = os.path.join(SCRIPT_DIR, "var.ini")
+
+    config = configparser.ConfigParser()
+    if not config.read(config_path):
+        raise RuntimeError(f"Configuration file not found: {config_path}")
 
     try:
-        ipam_prefixes = list(netbox_instance.ipam.prefixes.all())
-        logger.info(f"Successfully retrieved {len(ipam_prefixes)} IPAM prefixes")
-        logger.debug(f"First prefix retrieved: {ipam_prefixes[0].prefix if ipam_prefixes else 'None'}")
-        return ipam_prefixes
+        url = config["credentials"]["url"]
+        token = config["credentials"]["token"]
+        return url, token
+    except KeyError as exc:
+        raise RuntimeError(f"Missing configuration key in {config_path}: {exc}") from exc
 
+
+def get_ipam_prefixes(netbox_instance: pynetbox.api) -> List[object]:
+    """Retrieve all IPAM prefixes from NetBox.
+
+    Args:
+        netbox_instance: Authenticated NetBox client.
+
+    Returns:
+        A list of prefix records as returned by ``pynetbox``. The exact record type is a
+        ``pynetbox`` Record, so we type it as ``object`` to avoid tight coupling.
+
+    Raises:
+        Exception: Propagates any exception raised by the underlying API call.
+    """
+    logger.info("Retrieving IPAM prefixes from NetBox")
+    try:
+        prefixes = list(netbox_instance.ipam.prefixes.all())
+        logger.info("Retrieved %d prefix(es)", len(prefixes))
+        return prefixes
     except Exception:
         logger.error("Failed to retrieve IPAM prefixes", exc_info=True)
         raise
 
-def write_to_csv(data: List[pynetbox.models.ipam.Prefixes], filename: str) -> None:
-    """
-    Write IPAM prefixes data to a CSV file.
+
+def write_to_csv(prefixes: Sequence[object], filename: str) -> None:
+    """Write prefixes to a CSV file.
 
     Args:
-        data: IPAM prefixes data retrieved from Netbox
-        filename: Name of the CSV file to write data to
+        prefixes: Iterable of prefix objects (typically from :func:`get_ipam_prefixes`).
+        filename: Output filename (relative to ``SCRIPT_DIR``).
+
+    Side effects:
+        Creates/overwrites the CSV file at ``SCRIPT_DIR/filename``.
 
     Raises:
-        Exception: If there's an error writing to the CSV file
+        Exception: If the file cannot be written or prefix objects are missing attributes.
     """
-    logger = logging.getLogger(__name__)
     file_path = os.path.join(SCRIPT_DIR, filename)
-
-    logger.info(f"Starting CSV export to: {file_path}")
-    logger.debug(f"Total records to write: {len(data)}")
+    logger.info("Writing CSV export to %s", file_path)
 
     try:
-        with open(file_path, 'w', newline='', encoding='utf-8') as file:
-            writer = csv.writer(file)
+        with open(file_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
             writer.writerow(CSV_HEADERS)
 
-            for prefix in data:
-                try:
-                    # Extract data with safe fallbacks
-                    tag_names = [tag.name for tag in prefix.tags] if hasattr(prefix, 'tags') else []
-                    tenant_name = prefix.tenant.name if prefix.tenant else 'N/A'
-                    status_value = prefix.status.value if prefix.status else 'N/A'
-                    vrf_name = prefix.vrf.name if prefix.vrf else 'N/A'
+            for p in prefixes:
+                # Tags can come back as objects, dicts, or None depending on NetBox/pynetbox versions.
+                tags: List[str] = []
+                for t in getattr(p, "tags", []) or []:
+                    if isinstance(t, dict):
+                        tags.append(t.get("name") or t.get("slug") or str(t))
+                    else:
+                        tags.append(getattr(t, "name", str(t)))
 
-                    writer.writerow([
-                        prefix.prefix,
-                        vrf_name,
-                        status_value,
-                        ', '.join(tag_names),
-                        tenant_name
-                    ])
-                    logger.debug(f"Wrote prefix: {prefix.prefix}")
+                tenant_name = p.tenant.name if getattr(p, "tenant", None) else "N/A"
+                status_value = p.status.value if getattr(p, "status", None) else "N/A"
+                vrf_name = p.vrf.name if getattr(p, "vrf", None) else "N/A"
 
-                except AttributeError as attr_err:
-                    logger.warning(f"Missing attribute while processing prefix {prefix.prefix}: {str(attr_err)}")
-                except Exception:
-                    logger.error(f"Error processing row for prefix {prefix.prefix}",exc_info=True)
+                writer.writerow([p.prefix, vrf_name, status_value, ", ".join(tags), tenant_name])
 
-        logger.info(f"Successfully exported data to {filename}")
+        logger.info("Export completed: %s", filename)
 
     except Exception:
-        logger.error(f"Failed to write to CSV file: {filename}", exc_info=True)
+        logger.error("Failed to write CSV file %s", filename, exc_info=True)
         raise
 
-def load_config() -> tuple:
-    """
-    Load configuration from var.ini file.
-    
-    Returns:
-        tuple: (url, token) from configuration
-        
-    Raises:
-        Exception: If there's an error reading the configuration
-    """
-    logger = logging.getLogger(__name__)
-    config_path = os.path.join(SCRIPT_DIR, 'var.ini')
-
-    try:
-        logger.debug(f"Reading configuration from: {config_path}")
-        config = configparser.ConfigParser()
-        config.read(config_path)
-
-        url = config['credentials']['url']
-        token = config['credentials']['token']
-
-        logger.debug("Successfully loaded configuration")
-        return url, token
-
-    except Exception:
-        logger.error(f"Failed to load configuration from {config_path}", exc_info=True)
-        raise
 
 def main() -> None:
+    """CLI entrypoint.
+
+    Reads configuration, connects to NetBox, exports prefixes to ``ipam_prefixes.csv``.
+    Exits with status code 1 on failure.
     """
-    Main entry point of the script.
-    
-    Coordinates the export of IPAM prefixes from Netbox to CSV.
-    """
-    logger = setup_logging()
-    logger.info("Starting Netbox IPAM export process")
+    from logging_utils import configure_logging
+
+    configure_logging(app_name="netbox_export", script_dir=SCRIPT_DIR)
+    logger.info("Starting NetBox IPAM export")
 
     try:
-        # Load configuration
         url, token = load_config()
+        logger.info("Connecting to NetBox...")
+        nb = netbox_connection.connect_to_netbox(url, token)
+        logger.info("Connected to NetBox")
 
-        # Connect to Netbox
-        try:
-            logger.info("Connecting to Netbox...")
-            netbox_instance = netbox_connection.connect_to_netbox(url, token)
-            logger.info("Successfully connected to Netbox")
-        except Exception as e:
-            logger.error("Failed to connect to Netbox", exc_info=True)
-            raise
-
-        # Retrieve and export data
-        ipam_prefixes = get_ipam_prefixes(netbox_instance)
-        if ipam_prefixes:
-            write_to_csv(ipam_prefixes, 'ipam_prefixes.csv')
-            logger.info("Export process completed successfully")
+        prefixes = get_ipam_prefixes(nb)
+        if prefixes:
+            write_to_csv(prefixes, "ipam_prefixes.csv")
         else:
-            logger.warning("No IPAM prefixes found to export")
+            logger.warning("No prefixes found to export")
 
     except Exception:
-        logger.error("Script execution failed", exc_info=True)
+        logger.error("Export failed", exc_info=True)
         sys.exit(1)
+
 
 if __name__ == "__main__":
     main()

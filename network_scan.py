@@ -1,51 +1,87 @@
 #!/usr/bin/env python3
+"""network_scan.py
+
+Per-prefix Nmap scanner.
+
+This module performs an *ICMP/ARP ping sweep* (``nmap -sn``) of a given CIDR prefix and
+writes results to a timestamped CSV file in a prefix-specific folder.
+
+Key behaviors
+-------------
+- Scan options are read from ``var.ini`` under ``[scan_options]``:
+    - ``enable_dns`` (bool): whether to resolve DNS names (``-R``) or disable it (``-n``)
+    - ``enable_scantime`` (bool): whether to write a timestamp per discovered host
+- Results are appended to a CSV named::
+
+      nmap_results_<YYYY-MM-DD_HH-MM-SS>.csv
+
+- Thread safety:
+    - A module-level lock guards file creation and appends, so multiple worker threads
+      can scan different prefixes concurrently without corrupting CSV output.
+
+Important integration note
+--------------------------
+This module intentionally does *not* own ``prefix.info``. The scheduler (``main.py``)
+may store additional metadata there (e.g. effective scan interval). For that reason,
+:func:`_ensure_prefix_info` will only create a minimal file if missing and will never
+overwrite an existing one.
+
+Logging
+-------
+This is library code; it uses ``logging.getLogger(__name__)`` and inherits handlers from
+the entrypoint (scheduler).
 """
-Network Scanner Script.
 
-This script performs nmap scans on network prefixes retrieved from a CSV file.
-It includes comprehensive logging, error handling, and concurrent execution
-capabilities for efficient scanning operations.
+from __future__ import annotations
 
-The script:
-1. Reads network prefixes from a CSV file
-2. Performs concurrent nmap scans on active prefixes
-3. Writes results to CSV file immediately after each scan
-4. Removes each scanned network from input file immediately after scanning
-"""
-
-import csv
-import subprocess
-import os
-import sys
-from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import configparser
+import csv
 import logging
+import os
+import re
+import subprocess
 import threading
-from typing import Dict, List, Tuple, Optional
 from dataclasses import dataclass
-import tempfile
-import shutil
+from datetime import datetime
+from typing import List, Optional, Tuple
 
-# Script configuration
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-LOG_DIR = os.path.join(SCRIPT_DIR, 'logs')
-RESULTS_DIR = os.path.join(SCRIPT_DIR, 'results')
-MAX_WORKERS = 5
-NMAP_TIMEOUT = 300  # seconds
-FILE_LOCK = threading.Lock()
 
-# CSV field definitions
-INPUT_FIELDNAMES = ['Prefix', 'VRF', 'Status', 'Tags', 'Tenant']
-OUTPUT_FIELDNAMES = ['address', 'dns_name', 'status', 'tags', 'tenant', 'VRF', 'scantime']
+# `nmap` can be slow on large prefixes; keep a hard cap per prefix scan to avoid
+# indefinitely stuck scheduler workers.
+NMAP_TIMEOUT_SECONDS = 300
 
-# Ensure required directories exist
-for directory in (LOG_DIR, RESULTS_DIR):
-    os.makedirs(directory, exist_ok=True)
+# CSV writes are shared between worker threads; protect them with a single lock.
+_FILE_LOCK = threading.Lock()
 
-@dataclass
+# Output schema used by both scan output and later processing/import stages.
+OUTPUT_FIELDNAMES = ["address", "dns_name", "status", "tags", "tenant", "VRF", "scantime"]
+
+# Example Nmap lines:
+#   "Nmap scan report for host.example (10.0.0.1)"
+#   "Nmap scan report for 10.0.0.2"
+_NMAP_REPORT_RE = re.compile(
+    r"^Nmap scan report for (?:(?P<host>.+?)\s+\((?P<ip>.+?)\)|(?P<ip_only>.+))$"
+)
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
 class ScanResult:
-    """Data class for storing scan results."""
+    """One discovered host record produced from a scan.
+
+    Attributes:
+        address: Host IP with the same mask as the scanned prefix (e.g. ``10.0.0.1/24``).
+        dns_name: Optional reverse DNS name (only present when ``enable_dns`` is True and
+            DNS resolution succeeded).
+        status: NetBox IP status string written to the scan CSV (typically ``active``).
+        tags: Tag(s) used later by NetBox import (e.g. ``autoscan``).
+        tenant: Tenant name associated with the prefix at scan time.
+        VRF: VRF name associated with the prefix at scan time (or ``N/A``).
+        scantime: Timestamp string when the host was recorded (optional; controlled by var.ini).
+    """
+
     address: str
     dns_name: Optional[str]
     status: str
@@ -54,374 +90,211 @@ class ScanResult:
     VRF: str
     scantime: str
 
-def setup_logging() -> logging.Logger:
-    """Configure logging with both file and console handlers."""
-    logger = logging.getLogger(__name__)
-    logger.setLevel(logging.DEBUG)
 
-    # Create formatters
-    file_formatter = logging.Formatter(
-        '%(asctime)s - %(levelname)s - [%(filename)s:%(lineno)d] - %(message)s'
-    )
-    console_formatter = logging.Formatter(
-        '%(asctime)s - %(levelname)s - %(message)s'
-    )
-
-    # Create file handlers
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    debug_handler = logging.FileHandler(
-        os.path.join(LOG_DIR, f'network_scan_debug_{timestamp}.log')
-    )
-    debug_handler.setLevel(logging.DEBUG)
-    debug_handler.setFormatter(file_formatter)
-
-    error_handler = logging.FileHandler(
-        os.path.join(LOG_DIR, f'network_scan_error_{timestamp}.log')
-    )
-    error_handler.setLevel(logging.ERROR)
-    error_handler.setFormatter(file_formatter)
-
-    # Create console handler
-    console_handler = logging.StreamHandler()
-    console_handler.setLevel(logging.INFO)
-    console_handler.setFormatter(console_formatter)
-
-    # Add handlers to logger
-    logger.addHandler(debug_handler)
-    logger.addHandler(error_handler)
-    logger.addHandler(console_handler)
-
-    return logger
-
-def remove_prefix_from_csv(filename: str, prefix_to_remove: str) -> None:
-    """
-    Remove a single prefix from the CSV file immediately after successful scan.
-    Uses file locking to ensure thread safety.
-    
-    Args:
-        filename: Path to the CSV file
-        prefix_to_remove: The prefix to remove from the file
-    """
-    logger = logging.getLogger(__name__)
-    filepath = os.path.join(SCRIPT_DIR, filename)
-
-    with FILE_LOCK:  # Ensure thread safety when modifying the file
-        try:
-            # Create a temporary file
-            temp_file = tempfile.NamedTemporaryFile(
-                mode='w',
-                delete=False,
-                newline='',
-                encoding='utf-8',
-                dir=os.path.dirname(filepath)
-            )
-
-            removed = False
-            # Read and write in a single pass
-            with open(filepath, 'r', encoding='utf-8') as file:
-                reader = csv.DictReader(file)
-                writer = csv.DictWriter(temp_file, fieldnames=reader.fieldnames)
-                writer.writeheader()
-
-                for row in reader:
-                    if row['Prefix'] != prefix_to_remove:
-                        writer.writerow(row)
-                    else:
-                        removed = True
-
-            temp_file.close()
-
-            # Atomic replacement of the original file
-            shutil.move(temp_file.name, filepath)
-
-            if removed:
-                logger.info(f"Successfully removed prefix {prefix_to_remove} from {filename}")
-            else:
-                logger.warning(f"Prefix {prefix_to_remove} not found in {filename}")
-
-        except Exception as exc:
-            logger.error(f"Error removing prefix {prefix_to_remove} from CSV: {str(exc)}", exc_info=True)
-            if 'temp_file' in locals() and os.path.exists(temp_file.name):
-                os.unlink(temp_file.name)
-            raise
-
-def write_scan_results(
-    results: List[ScanResult],
-    output_folder: str,
-    start_time: datetime
-) -> None:
-    """
-    Write scan results to CSV file immediately.
-    Uses file locking to ensure thread safety.
-    
-    Args:
-        results: List of scan results to write
-        output_folder: Folder to write results to
-        start_time: Script start time for file naming
-    """
-    logger = logging.getLogger(__name__)
-    start_time_str = start_time.strftime('%Y-%m-%d_%H-%M-%S')
-    output_file = os.path.join(output_folder, f'nmap_results_{start_time_str}.csv')
-
-    try:
-        with FILE_LOCK:
-            is_new_file = not os.path.exists(output_file)
-
-            with open(output_file, 'a', newline='', encoding='utf-8') as file:
-                writer = csv.DictWriter(file, fieldnames=OUTPUT_FIELDNAMES)
-
-                if is_new_file:
-                    writer.writeheader()
-
-                for result in results:
-                    writer.writerow(vars(result))
-
-            logger.debug(f"Wrote {len(results)} results to {output_file}")
-
-    except Exception as exc:
-        logger.error(f"Error writing results to CSV: {str(exc)}", exc_info=True)
-        raise
-
-def read_from_csv(filename: str) -> List[Dict[str, str]]:
-    """
-    Read data from a CSV file.
-
-    Args:
-        filename: Path to the CSV file
+def _read_scan_options() -> tuple[bool, bool]:
+    """Read scanner feature toggles from var.ini.
 
     Returns:
-        List of dictionaries representing rows from the CSV file
-        
-    Raises:
-        FileNotFoundError: If the file doesn't exist
-        csv.Error: If there's an error reading the CSV file
+        (enable_dns, enable_scantime)
     """
-    logger = logging.getLogger(__name__)
-    filepath = os.path.join(SCRIPT_DIR, filename)
+    config = configparser.ConfigParser()
+    config.read(os.path.join(SCRIPT_DIR, "var.ini"))
+    enable_dns = config.getboolean("scan_options", "enable_dns", fallback=True)
+    enable_scantime = config.getboolean("scan_options", "enable_scantime", fallback=True)
+    return enable_dns, enable_scantime
+
+
+def _ensure_prefix_info(folder: str, prefix: str) -> None:
+    """Ensure a minimal ``prefix.info`` exists without overwriting.
+
+    The scheduler (``main.py``) owns the full content of ``prefix.info`` and may store
+    extra metadata such as ``scan_interval_hours``. Overwriting here would silently delete
+    that metadata, so this function only creates the file when it does not exist.
+
+    Args:
+        folder: Prefix output folder (created if missing).
+        prefix: CIDR string to write if the file is missing.
+
+    Side effects:
+        May create ``<folder>/prefix.info`` containing one line ``prefix=<CIDR>``.
+    """
+    os.makedirs(folder, exist_ok=True)
+    info_path = os.path.join(folder, "prefix.info")
+
+    if os.path.exists(info_path):
+        return
 
     try:
-        logger.info(f"Reading CSV file: {filepath}")
-        with FILE_LOCK:  # Add lock when reading to ensure consistency
-            with open(filepath, 'r', encoding='utf-8') as file:
-                reader = csv.DictReader(file)
-                data = [row for row in reader]
+        with open(info_path, "w", encoding="utf-8") as f:
+            f.write(f"prefix={prefix.strip()}\n")
+    except Exception:
+        logger.warning("Failed to create %s", info_path, exc_info=True)
 
-        logger.info(f"Successfully read {len(data)} rows from {filename}")
-        return data
 
-    except FileNotFoundError:
-        logger.error(f"File not found: {filepath}")
-        raise
-    except csv.Error as exc:
-        logger.error(f"Error reading CSV file {filepath}: {str(exc)}")
-        raise
+def _ensure_scan_csv(folder: str, ts: datetime) -> str:
+    """Create the scan CSV for a given scan timestamp, if missing.
+
+    Args:
+        folder: Prefix folder.
+        ts: Scan timestamp used to build the output filename.
+
+    Returns:
+        Absolute path to the CSV file.
+
+    Thread safety:
+        Creation is protected by ``_FILE_LOCK`` to avoid two threads attempting to
+        create/write the header at the same time.
+    """
+    os.makedirs(folder, exist_ok=True)
+    filename = f"nmap_results_{ts.strftime('%Y-%m-%d_%H-%M-%S')}.csv"
+    path = os.path.join(folder, filename)
+
+    with _FILE_LOCK:
+        if not os.path.exists(path):
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                csv.DictWriter(f, fieldnames=OUTPUT_FIELDNAMES).writeheader()
+
+    return path
+
+
+def _parse_nmap_report_line(
+    line: str,
+    prefix: str,
+    tenant: str,
+    vrf: str,
+    enable_scantime: bool,
+) -> Optional[ScanResult]:
+    """Parse an ``nmap`` output line into a :class:`ScanResult`.
+
+    Args:
+        line: Raw stdout line from ``nmap``.
+        prefix: Scanned prefix (used to apply the same mask to each discovered host).
+        tenant: Tenant name to associate with this scan result.
+        vrf: VRF name to associate with this scan result.
+        enable_scantime: Whether to include a timestamp.
+
+    Returns:
+        A :class:`ScanResult` when the line matches the expected format, else ``None``.
+    """
+    m = _NMAP_REPORT_RE.match(line.strip())
+    if not m:
+        return None
+
+    ip = (m.group("ip") or m.group("ip_only") or "").strip()
+    host = (m.group("host") or "").strip() or None
+    if not ip:
+        return None
+
+    mask = prefix.split("/")[-1]
+    return ScanResult(
+        address=f"{ip}/{mask}",
+        dns_name=host,
+        status="active",
+        tags="autoscan",
+        tenant=tenant,
+        VRF=vrf,
+        scantime=datetime.now().strftime("%Y-%m-%d %H:%M:%S") if enable_scantime else "",
+    )
+
 
 def run_nmap_on_prefix(
+    *,
     prefix: str,
     tenant: str,
     VRF: str,
     script_start_time: datetime,
-    input_filename: str
+    input_filename=None,  # kept for backward compatibility
+    output_folder: str,
+    remove_from_input: bool = False,  # kept for backward compatibility
 ) -> Tuple[List[ScanResult], bool]:
-    """
-    Run nmap scan on a given prefix, write results and remove from input file if successful.
+    """Run an Nmap ping scan on a prefix and append results to CSV.
 
     Args:
-        prefix: Network prefix to scan
-        tenant: Tenant associated with the prefix
-        VRF: VRF associated with the prefix
-        script_start_time: Start time of the script for result file naming
-        input_filename: Name of the input CSV file to update
+        prefix: Target CIDR (e.g. ``192.0.2.0/24``).
+        tenant: Tenant name to store with each discovered host record.
+        VRF: VRF name to store with each discovered host record.
+        script_start_time: Timestamp used to name the CSV output file. This allows the
+            scheduler to group all results from a scan cycle into a single file per prefix.
+        input_filename: Legacy/unused parameter kept for API compatibility.
+        output_folder: Folder where scan outputs are written.
+        remove_from_input: Legacy/unused parameter kept for API compatibility.
 
     Returns:
-        Tuple containing list of scan results and success status
-    """
-    logger = logging.getLogger(__name__)
-    logger.info(f"Starting scan on prefix: {prefix}")
+        (results, success)
 
-    config = configparser.ConfigParser()
-    config.read('var.ini')
-    enable_dns = config.getboolean('scan_options', 'enable_dns', fallback=True)
+        - results: list of :class:`ScanResult` for each discovered host
+        - success: True when the scan ran to completion and output was written
+
+    Failure modes:
+        - Timeout -> returns ``([], False)``
+        - Missing nmap binary -> returns ``([], False)``
+        - Any unexpected exception -> returns ``([], False)``
+
+    Notes:
+        ``nmap`` is invoked with:
+        - ``-sn``: host discovery only (no port scan)
+        - ``-T4``: faster timing template
+        - ``--min-parallelism 10`` and ``--max-retries 2``: keep scans bounded
+        - ``-R`` or ``-n`` depending on DNS option
+    """
+    del input_filename, remove_from_input
+
+    enable_dns, enable_scantime = _read_scan_options()
+
+    _ensure_prefix_info(output_folder, prefix)
+    csv_path = _ensure_scan_csv(output_folder, script_start_time)
+
+    cmd = [
+        "nmap",
+        "-sn",
+        "-T4",
+        "--min-parallelism",
+        "10",
+        "--max-retries",
+        "2",
+        "-R" if enable_dns else "-n",
+        prefix,
+    ]
 
     try:
-        command = [
-            "nmap",
-            "-sn",  # Ping scan
-            "-T4",  # Aggressive timing
-            "--min-parallelism", "10",
-            "--max-retries", "2"
-        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        stdout, stderr = proc.communicate(timeout=NMAP_TIMEOUT_SECONDS)
 
-        if enable_dns:
-            command.append("-R")
-        else:
-            command.append("-n")
+        if proc.returncode not in (0, None) and stderr:
+            logger.warning("nmap returned code %s for %s. stderr=%s", proc.returncode, prefix, stderr.strip())
 
-        command.append(prefix)
+        results: List[ScanResult] = []
+        for line in stdout.splitlines():
+            if line.startswith("Nmap scan report for "):
+                r = _parse_nmap_report_line(line, prefix, tenant, VRF, enable_scantime)
+                if r:
+                    results.append(r)
 
-        process = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True
-        )
+        # Append results to the scan CSV. File writes are protected by the lock.
+        with _FILE_LOCK:
+            with open(csv_path, "a", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=OUTPUT_FIELDNAMES)
+                for r in results:
+                    writer.writerow(
+                        {
+                            "address": r.address,
+                            "dns_name": r.dns_name or "",
+                            "status": r.status,
+                            "tags": r.tags,
+                            "tenant": r.tenant,
+                            "VRF": r.VRF,
+                            "scantime": r.scantime,
+                        }
+                    )
 
-        output, error = process.communicate(timeout=NMAP_TIMEOUT)
-
-        if process.returncode != 0:
-            logger.error(f"Nmap error for {prefix}: {error}")
-            return [], False
-
-        results = []
-        for line in output.split('\n'):
-            if "Nmap scan report for" in line:
-                result = _parse_nmap_output(line, prefix, tenant, VRF)
-                if result:
-                    results.append(result)
-
-        # If scan was successful:
-        # 1. Write results immediately
-        # 2. Remove prefix from input file
-        if process.returncode == 0:
-            if results:
-                write_scan_results(results, RESULTS_DIR, script_start_time)
-            remove_prefix_from_csv(input_filename, prefix)
-            logger.info(f"Completed scan on prefix: {prefix} - Found {len(results)} hosts")
-            return results, True
-
-        return [], False
+        return results, True
 
     except subprocess.TimeoutExpired:
-        logger.error(f"Scan timeout for prefix: {prefix}")
-        process.kill()
+        logger.error("nmap timed out after %ss for prefix %s", NMAP_TIMEOUT_SECONDS, prefix, exc_info=True)
         return [], False
-    except Exception as exc:
-        logger.error(f"Error scanning prefix {prefix}: {str(exc)}", exc_info=True)
+    except FileNotFoundError:
+        logger.error("nmap binary not found on PATH; cannot scan prefix %s", prefix, exc_info=True)
         return [], False
-
-def _parse_nmap_output(
-    line: str,
-    prefix: str,
-    tenant: str,
-    VRF: str
-) -> Optional[ScanResult]:
-    """Parse a single line of nmap output."""
-    logger = logging.getLogger(__name__)
-
-    config = configparser.ConfigParser()
-    config.read('var.ini')
-    enable_scantime = config.getboolean('scan_options', 'enable_scantime', fallback=True)
-
-    scantime = datetime.now().strftime('%Y-%m-%d %H:%M:%S') if enable_scantime else None
-
-    try:
-        parts = line.split()
-        dns_name = None
-
-        if len(parts) > 5:
-            dns_name = parts[4]
-            address = parts[5].strip('()')
-        else:
-            address = parts[-1].strip('()')
-
-        subnet_mask = prefix.split('/')[-1]
-        address_with_mask = f"{address}/{subnet_mask}"
-
-        return ScanResult(
-            address=address_with_mask,
-            dns_name=dns_name,
-            status='active',
-            tags='autoscan',
-            tenant=tenant,
-            VRF=VRF,
-            scantime=scantime
-        )
-
     except Exception:
-        logger.error(f"Error parsing nmap output line: {line}", exc_info=True)
-        return None
-
-def write_results_to_csv(
-    results: List[ScanResult],
-    output_folder: str,
-    start_time: datetime
-) -> None:
-    """Write scan results to CSV file."""
-    logger = logging.getLogger(__name__)
-    start_time_str = start_time.strftime('%Y-%m-%d_%H-%M-%S')
-    output_file = os.path.join(output_folder, f'nmap_results_{start_time_str}.csv')
-
-    try:
-        with FILE_LOCK:
-            is_new_file = not os.path.exists(output_file)
-
-            with open(output_file, 'a', newline='', encoding='utf-8') as file:
-                writer = csv.DictWriter(file, fieldnames=OUTPUT_FIELDNAMES)
-
-                if is_new_file:
-                    writer.writeheader()
-
-                for result in results:
-                    writer.writerow(vars(result))
-
-        logger.debug(f"Wrote {len(results)} results to {output_file}")
-
-    except Exception as exc:
-        logger.error(f"Error writing results to CSV: {str(exc)}", exc_info=True)
-        raise
-
-def process_network_prefixes() -> None:
-    """Main function to coordinate network scanning operations."""
-    logger = logging.getLogger(__name__)
-    logger.info("Starting network scanning process")
-
-    try:
-        # Read input data
-        input_filename = 'ipam_prefixes.csv'
-        data = read_from_csv(input_filename)
-
-        # Filter active prefixes
-        rows_to_scan = [
-            row for row in data
-            if row['Status'] == 'active' and 'Disable Automatic Scanning' not in row['Tags']
-        ]
-
-        logger.info(f"Found {len(rows_to_scan)} prefixes to scan")
-
-        # Record script start time for consistent file naming
-        script_start_time = datetime.now()
-
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-            futures = {
-                executor.submit(
-                    run_nmap_on_prefix,
-                    row['Prefix'],
-                    row['Tenant'],
-                    row['VRF'],
-                    script_start_time,
-                    input_filename
-                ): row for row in rows_to_scan
-            }
-
-            # Wait for all futures to complete
-            for future in as_completed(futures):
-                try:
-                    results, success = future.result()
-                    if success:
-                        logger.info(f"Successfully processed: {futures[future]['Prefix']}")
-                except Exception:
-                    logger.error("Error processing scan result", exc_info=True)
-
-        logger.info("Network scanning process completed")
-
-    except Exception:
-        logger.error("Fatal error during scanning process", exc_info=True)
-        sys.exit(1)
-
-def main() -> None:
-    """Main entry point of the script."""
-    logger = setup_logging()
-    process_network_prefixes()
-
-if __name__ == "__main__":
-    main()
+        logger.error("Scan failed for prefix %s", prefix, exc_info=True)
+        return [], False
