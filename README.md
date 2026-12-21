@@ -2,7 +2,7 @@
 
 NetBox Nmap Scan is a long-running scheduler that discovers hosts in eligible NetBox prefixes and updates their IP address records. It scans prefixes only when their next scan is due, keeps per-prefix scan history, and imports the latest results back into NetBox.
 
-> **Before the first run:** A prefix with no scan history is immediately due, and there is no dry-run mode. The first cycle can scan every eligible active prefix and write discovered addresses to NetBox. Review the active prefixes, apply `Disable Automatic Scanning` or the enabled `scanrm` exclusions, confirm the NetBox write permissions, and scan only authorized ranges before starting. Exclusions apply to individual prefix records: if an eligible aggregate overlaps an excluded child prefix, the aggregate can still scan that address range. Exclude or adjust the aggregate too. For a cautious rollout, leave only a small test prefix eligible and set `scan_max_workers = 1`.
+> **Before the first run:** A prefix with no scan history is immediately due, and there is no dry-run mode. The first cycle can scan every eligible active prefix and write discovered addresses to NetBox. Review the active prefixes, enable `use_scanrm_cf`, and set the `Disable Automatic Scanning` Prefix custom field (`scanrm`) on prefixes to exclude. Confirm the NetBox write permissions, and scan only authorized ranges before starting. Exclusions apply to individual prefix records: if an eligible aggregate overlaps an excluded child prefix, the aggregate can still scan that address range. Exclude or adjust the aggregate too. For a cautious rollout, leave only a small test prefix eligible and set `scan_max_workers = 1`.
 
 ## Quick start
 
@@ -23,18 +23,21 @@ Stop the scheduler with **Ctrl+C**. It checks prefixes repeatedly and sleeps bet
 
 ## NetBox setup
 
-Create or use these tags:
+### Migrating from older versions
+
+Older versions excluded prefixes tagged `Disable Automatic Scanning`. This version no longer checks that tag. For every prefix that should remain excluded, set the boolean Prefix custom field `scanrm` (label: `Disable Automatic Scanning`) to `true`, and ensure `use_scanrm_cf = true` in `var.ini`. A prefix that only retains the old tag may now be scanned if it is otherwise eligible. After verifying the custom-field values, you can remove the old tag.
+
+Create or use this tag:
 
 | Tag | Purpose |
 |---|---|
-| `Disable Automatic Scanning` | Excludes a prefix from automatic scans. |
 | `autoscan` | Marks IP addresses created by the scanner. |
 
 Optional custom fields on **Prefix** records:
 
 | Field name | Type / value | Effect |
 |---|---|---|
-| `scanrm` | Boolean | When `use_scanrm_cf = true`, a truthy value excludes that prefix from scanning. |
+| `scanrm` (label: `Disable Automatic Scanning`) | Boolean | When `use_scanrm_cf = true`, a truthy value excludes that prefix from scanning. |
 | `scaninterval` | Positive integer, hours | When `per_prefix_scan_interval = true`, overrides the global interval for that prefix. |
 
 Custom field on **IP Address** records:

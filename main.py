@@ -27,7 +27,6 @@ Prefix eligibility rules
 ------------------------
 A prefix is scanned only when:
 - NetBox prefix status is ``active``; and
-- It does *not* have the tag ``Disable Automatic Scanning``; and
 - Optional custom-field rules (controlled via ``var.ini``) do not exclude it.
 
 Optional behavior toggles (var.ini)
@@ -111,6 +110,24 @@ _IN_PROGRESS: set[str] = set()
 _IN_PROGRESS_LOCK = threading.Lock()
 
 
+def _get_scan_option_int(config: configparser.ConfigParser, option: str, default: int) -> int:
+    """Read an optional integer scan setting, using its code default if malformed."""
+    try:
+        return config.getint("scan_options", option, fallback=default)
+    except ValueError:
+        logger.warning("Invalid integer for [scan_options] %s; using default %s", option, default)
+        return default
+
+
+def _get_scan_option_bool(config: configparser.ConfigParser, option: str, default: bool) -> bool:
+    """Read an optional boolean scan setting, using its code default if malformed."""
+    try:
+        return config.getboolean("scan_options", option, fallback=default)
+    except ValueError:
+        logger.warning("Invalid boolean for [scan_options] %s; using default %s", option, default)
+        return default
+
+
 def load_scheduler_config() -> Tuple[str, str, int, bool, bool, int, int, int]:
     """Load scheduler configuration from var.ini."""
     config_path = os.path.join(SCRIPT_DIR, "var.ini")
@@ -122,16 +139,16 @@ def load_scheduler_config() -> Tuple[str, str, int, bool, bool, int, int, int]:
     url = config["credentials"]["url"]
     token = config["credentials"]["token"]
 
-    scan_interval_hours = config.getint("scan_options", "scan_interval_hours", fallback=4)
-    per_prefix_scan_interval = config.getboolean("scan_options", "per_prefix_scan_interval", fallback=False)
+    scan_interval_hours = _get_scan_option_int(config, "scan_interval_hours", 4)
+    per_prefix_scan_interval = _get_scan_option_bool(config, "per_prefix_scan_interval", False)
 
     # Independent switch for scanrm custom field
-    use_scanrm_cf = config.getboolean("scan_options", "use_scanrm_cf", fallback=False)
+    use_scanrm_cf = _get_scan_option_bool(config, "use_scanrm_cf", False)
 
-    scheduler_sleep_seconds = config.getint("scan_options", "scheduler_sleep_seconds", fallback=300)
-    scan_max_workers = config.getint("scan_options", "scan_max_workers", fallback=5)
+    scheduler_sleep_seconds = _get_scan_option_int(config, "scheduler_sleep_seconds", 300)
+    scan_max_workers = _get_scan_option_int(config, "scan_max_workers", 5)
 
-    keep_last = config.getint("scan_options", "nmap_results_keep_last", fallback=4)
+    keep_last = _get_scan_option_int(config, "nmap_results_keep_last", 4)
 
     return (
         url,
@@ -251,10 +268,6 @@ def get_active_prefixes(
 
         status_value = p.status.value if getattr(p, "status", None) else "N/A"
         if status_value != "active":
-            continue
-
-        tag_names = [getattr(tag, "name", str(tag)) for tag in getattr(p, "tags", []) or []]
-        if "Disable Automatic Scanning" in tag_names:
             continue
 
         cf = getattr(p, "custom_fields", None) or {}
