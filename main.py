@@ -88,7 +88,7 @@ import os
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from typing import Dict, List, Tuple
 
@@ -527,6 +527,40 @@ def _prefix_task_key(prefix: str, vrf: str) -> str:
     return f"{prefix}__{vrf or 'N/A'}"
 
 
+def _release_prefix_task(key: str) -> None:
+    with _IN_PROGRESS_LOCK:
+        _IN_PROGRESS.discard(key)
+
+
+def _submit_prefix_task(
+    executor: ThreadPoolExecutor,
+    url: str,
+    token: str,
+    prefix_info: Dict[str, str],
+) -> Future | None:
+    """Reserve and submit a prefix task, releasing the reservation on every exit."""
+    prefix = prefix_info["prefix"]
+    vrf = prefix_info["vrf"]
+    key = _prefix_task_key(prefix, vrf)
+
+    with _IN_PROGRESS_LOCK:
+        if key in _IN_PROGRESS:
+            return None
+        _IN_PROGRESS.add(key)
+
+    try:
+        future = executor.submit(run_scan_for_prefix, url, token, prefix_info)
+    except Exception:
+        _release_prefix_task(key)
+        raise
+
+    future._prefix_key = key  # type: ignore[attr-defined]
+    future._prefix = prefix  # type: ignore[attr-defined]
+    future._vrf = vrf  # type: ignore[attr-defined]
+    future.add_done_callback(lambda _future, task_key=key: _release_prefix_task(task_key))
+    return future
+
+
 def run_scan_for_prefix(url: str, token: str, prefix_info: Dict[str, str]) -> None:
     """Worker task: scan + process + import for a single prefix folder."""
     prefix = prefix_info["prefix"]
@@ -633,16 +667,9 @@ def main() -> None:
                     ):
                         continue
 
-                    key = _prefix_task_key(prefix, vrf)
-                    with _IN_PROGRESS_LOCK:
-                        if key in _IN_PROGRESS:
-                            continue
-                        _IN_PROGRESS.add(key)
-
-                    fut = executor.submit(run_scan_for_prefix, url, token, p)
-                    fut._prefix_key = key  # type: ignore[attr-defined]
-                    fut._prefix = prefix  # type: ignore[attr-defined]
-                    fut._vrf = vrf  # type: ignore[attr-defined]
+                    fut = _submit_prefix_task(executor, url, token, p)
+                    if fut is None:
+                        continue
                     futures.append(fut)
                     scheduled_count += 1
 
@@ -657,10 +684,6 @@ def main() -> None:
                         fut.result()
                     except Exception:
                         logger.error("Unhandled error while processing prefix %s (VRF=%s)", prefix, vrf, exc_info=True)
-                    finally:
-                        if key:
-                            with _IN_PROGRESS_LOCK:
-                                _IN_PROGRESS.discard(key)
 
             except KeyboardInterrupt:
                 logger.info("Scheduler interrupted by user, exiting.")
