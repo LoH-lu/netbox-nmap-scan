@@ -41,6 +41,7 @@ import csv
 import ipaddress
 import logging
 import os
+import tempfile
 from typing import Dict, List
 
 CSV_FIELDNAMES = ["address", "dns_name", "status", "scantime", "tags", "tenant", "VRF"]
@@ -73,6 +74,40 @@ def _read_rows(path: str) -> Dict[str, Dict[str, str]]:
             vrf = row.get("VRF", "N/A") or "N/A"
             data[f"{ip}__{vrf}"] = row
     return data
+
+
+def _write_rows_atomically(rows: List[Dict[str, str]], output_file: str) -> None:
+    """Publish a complete CSV while preserving any previous output on failure."""
+    output_dir = os.path.dirname(output_file) or "."
+    os.makedirs(output_dir, exist_ok=True)
+    temp_path: str | None = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            newline="",
+            encoding="utf-8",
+            dir=output_dir,
+            prefix=f".{os.path.basename(output_file)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            temp_path = f.name
+            writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES)
+            writer.writeheader()
+            writer.writerows(rows)
+            f.flush()
+            os.fsync(f.fileno())
+
+        os.replace(temp_path, output_file)
+        temp_path = None
+    except Exception:
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                logger.warning("Failed to remove temporary import CSV %s", temp_path, exc_info=True)
+        raise
 
 
 def process_scan_results_in_dir(results_dir: str, output_file: str) -> None:
@@ -128,11 +163,7 @@ def process_scan_results_in_dir(results_dir: str, output_file: str) -> None:
     # Sort by IP address to produce stable diffs and human-friendly output.
     rows.sort(key=lambda r: ipaddress.ip_address(r["address"].split("/")[0]))
 
-    os.makedirs(os.path.dirname(output_file) or ".", exist_ok=True)
-    with open(output_file, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES)
-        writer.writeheader()
-        writer.writerows(rows)
+    _write_rows_atomically(rows, output_file)
 
     logger.debug(
         "Processed %s -> %s (latest=%s, previous=%s, rows=%d)",

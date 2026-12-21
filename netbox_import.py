@@ -341,7 +341,7 @@ def _load_max_workers() -> int:
     return max(1, workers)
 
 
-def write_data_to_netbox(url: str, token: str, csv_file: str) -> None:
+def write_data_to_netbox(url: str, token: str, csv_file: str) -> bool:
     """Import IP addresses from a CSV file into NetBox.
 
     Args:
@@ -395,8 +395,10 @@ def write_data_to_netbox(url: str, token: str, csv_file: str) -> None:
 
     if failures:
         logger.error("Import completed with %d failure(s). See error log for details.", failures)
-    else:
-        logger.info("Import completed successfully: %s", csv_path)
+        return False
+
+    logger.info("Import completed successfully: %s", csv_path)
+    return True
 
 
 def main() -> None:

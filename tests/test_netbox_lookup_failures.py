@@ -1,9 +1,11 @@
+import csv
 import importlib.util
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -109,6 +111,34 @@ class NetBoxLookupFailureTests(unittest.TestCase):
 
         self.assertEqual(len(client.ipam.ip_addresses.created), 1)
         self.assertEqual(client.ipam.ip_addresses.created[0]["address"], "192.0.2.10/24")
+
+    def write_csv(self, path):
+        with path.open("w", newline="", encoding="utf-8") as csv_file:
+            writer = csv.DictWriter(csv_file, fieldnames=list(self.row()))
+            writer.writeheader()
+            writer.writerow(self.row())
+
+    def test_importer_reports_row_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            csv_path = Path(folder) / "addresses.csv"
+            self.write_csv(csv_path)
+            with patch.object(self.module, "connect_to_netbox", return_value=object()), patch.object(
+                self.module, "_load_max_workers", return_value=1
+            ), patch.object(self.module, "_process_row", side_effect=RuntimeError("row failed")):
+                result = self.module.write_data_to_netbox("url", "token", str(csv_path))
+
+        self.assertIs(result, False)
+
+    def test_importer_reports_success_when_all_rows_succeed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            csv_path = Path(folder) / "addresses.csv"
+            self.write_csv(csv_path)
+            with patch.object(self.module, "connect_to_netbox", return_value=object()), patch.object(
+                self.module, "_load_max_workers", return_value=1
+            ), patch.object(self.module, "_process_row", return_value=None):
+                result = self.module.write_data_to_netbox("url", "token", str(csv_path))
+
+        self.assertIs(result, True)
 
 
 if __name__ == "__main__":

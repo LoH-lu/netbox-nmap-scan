@@ -101,7 +101,10 @@ The scheduler runs Nmap host discovery (`-sn`), processes results against the pr
 | `192.0.2.0/24`, no VRF | `192.0.2.0_24` |
 | `192.0.2.0/24`, VRF `corp` | `192.0.2.0_24__corp` |
 
+If distinct prefix/VRF records would map to the same sanitized folder, the scheduler logs the collision and skips those records rather than sharing their history. Resolve the naming collision before expecting those prefixes to scan.
+
 - `logs/` stores the scheduler and module logs, rotated daily according to `[logging]`.
+- `ipam_addresses.pending.csv` stores computed import work until every row is successfully applied in NetBox. The scheduler retries it each cycle and does not rescan that prefix while the file remains.
 - Old scan CSVs are removed according to `nmap_results_keep_last`.
 
 Keep `PREFIXES/` between restarts; it contains the history used to decide when a prefix is due and which addresses have become deprecated.

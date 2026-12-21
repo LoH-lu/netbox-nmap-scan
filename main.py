@@ -17,10 +17,10 @@ For each scan cycle it:
    the effective scan interval).
 5) Runs prefix scans concurrently using a thread pool:
       - Nmap discovery (``network_scan``)
-      - Merge with previous scan and produce ``ipam_addresses.csv`` (``scan_processor``)
-      - Import into NetBox (``netbox_import``)
+      - Merge with previous scan and atomically produce ``ipam_addresses.pending.csv`` (``scan_processor``)
+      - Import into NetBox (``netbox_import``), retaining the pending CSV until every row succeeds
 6) Performs housekeeping:
-      - Deletes stale ``ipam_addresses.csv`` in prefix folders.
+      - Deletes stale legacy ``ipam_addresses.csv`` files in prefix folders.
       - Keeps only the most recent ``nmap_results_*.csv`` files (configurable).
 
 Prefix eligibility rules
@@ -62,9 +62,9 @@ Each prefix folder contains:
 - ``nmap_results_<timestamp>.csv``:
     Raw scan observations produced by :mod:`network_scan`.
 
-- ``ipam_addresses.csv``:
-    NetBox-ready CSV produced by :mod:`scan_processor` (deleted during cleanup to avoid
-    re-importing stale data).
+- ``ipam_addresses.pending.csv``:
+    NetBox-ready CSV produced by :mod:`scan_processor`; retained and retried after failed
+    imports, and removed only after every row succeeds.
 
 Concurrency and safety
 ----------------------
@@ -101,6 +101,7 @@ from logging_utils import configure_logging
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PREFIXES_DIR = os.path.join(SCRIPT_DIR, "PREFIXES")
+PENDING_IMPORT_FILENAME = "ipam_addresses.pending.csv"
 os.makedirs(PREFIXES_DIR, exist_ok=True)
 
 configure_logging(app_name="scheduler", script_dir=SCRIPT_DIR)
@@ -429,6 +430,55 @@ def cleanup_all_prefix_folders(keep_last: int, skip_folders: set[str] | None = N
     )
 
 
+def retry_pending_imports(
+    url: str,
+    token: str,
+    skip_folders: set[str] | None = None,
+) -> set[str]:
+    """Retry pending per-prefix imports and return folders still unresolved."""
+    skip_folder_keys = {_folder_collision_key(folder) for folder in (skip_folders or set())}
+    unresolved_folders: set[str] = set()
+
+    try:
+        folder_names = os.listdir(PREFIXES_DIR)
+    except FileNotFoundError:
+        return unresolved_folders
+
+    for folder_name in folder_names:
+        folder_path = os.path.join(PREFIXES_DIR, folder_name)
+        if not os.path.isdir(folder_path):
+            continue
+
+        pending_csv = os.path.join(folder_path, PENDING_IMPORT_FILENAME)
+        if not os.path.isfile(pending_csv):
+            continue
+
+        if _folder_collision_key(folder_name) in skip_folder_keys:
+            logger.error("Retaining pending import in ambiguous prefix folder %s", folder_path)
+            unresolved_folders.add(folder_name)
+            continue
+
+        try:
+            imported = netbox_import.write_data_to_netbox(url, token, pending_csv)
+        except Exception:
+            logger.error("Failed to retry pending import %s", pending_csv, exc_info=True)
+            imported = False
+
+        if not imported:
+            logger.error("Pending import remains unresolved for %s", pending_csv)
+            unresolved_folders.add(folder_name)
+            continue
+
+        try:
+            os.remove(pending_csv)
+            logger.info("Completed pending import %s", pending_csv)
+        except OSError:
+            logger.error("Failed to remove completed pending import %s", pending_csv, exc_info=True)
+            unresolved_folders.add(folder_name)
+
+    return unresolved_folders
+
+
 def get_last_scan_time(prefix_dir: str) -> datetime | None:
     """Determine last scan time from the newest nmap_results_*.csv."""
     try:
@@ -592,11 +642,17 @@ def run_scan_for_prefix(url: str, token: str, prefix_info: Dict[str, str]) -> No
 
     logger.info("Scan completed for prefix %s (VRF=%s): %d active host(s)", prefix, vrf, len(results))
 
-    output_csv = os.path.join(prefix_dir, "ipam_addresses.csv")
+    output_csv = os.path.join(prefix_dir, PENDING_IMPORT_FILENAME)
     scan_processor.process_scan_results_in_dir(prefix_dir, output_csv)
 
     logger.info("Importing scan results into Netbox for prefix %s (VRF=%s)", prefix, vrf)
-    netbox_import.write_data_to_netbox(url, token, output_csv)
+    if netbox_import.write_data_to_netbox(url, token, output_csv):
+        try:
+            os.remove(output_csv)
+        except OSError:
+            logger.error("Failed to remove completed pending import %s", output_csv, exc_info=True)
+    else:
+        logger.error("Import remains pending for prefix %s (VRF=%s)", prefix, vrf)
 
 
 def main() -> None:
@@ -644,6 +700,10 @@ def main() -> None:
                     default_scan_interval_hours=scan_interval_hours,
                     collision_folders=collision_folders,
                 )
+                pending_import_folders = retry_pending_imports(url, token, skip_folders=collision_folders)
+                pending_import_folder_keys = {
+                    _folder_collision_key(folder) for folder in pending_import_folders
+                }
 
                 precreate_prefix_folders(prefixes)
                 cleanup_all_prefix_folders(keep_last, skip_folders=collision_folders)
@@ -657,6 +717,10 @@ def main() -> None:
 
                     folder_name = sanitize_prefix_folder_name(prefix, vrf)
                     prefix_dir = os.path.join(PREFIXES_DIR, folder_name)
+
+                    if _folder_collision_key(folder_name) in pending_import_folder_keys:
+                        logger.warning("Skipping scan for %s (VRF=%s); import remains pending", prefix, vrf)
+                        continue
 
                     # Due decision uses prefix.info and will auto-migrate legacy/missing interval.
                     if not is_scan_due(
