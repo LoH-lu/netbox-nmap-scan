@@ -40,6 +40,7 @@ import logging
 import os
 import re
 import subprocess
+import tempfile
 import threading
 from dataclasses import dataclass
 from datetime import datetime
@@ -131,30 +132,57 @@ def _ensure_prefix_info(folder: str, prefix: str) -> None:
         logger.warning("Failed to create %s", info_path, exc_info=True)
 
 
-def _ensure_scan_csv(folder: str, ts: datetime) -> str:
-    """Create the scan CSV for a given scan timestamp, if missing.
-
-    Args:
-        folder: Prefix folder.
-        ts: Scan timestamp used to build the output filename.
-
-    Returns:
-        Absolute path to the CSV file.
-
-    Thread safety:
-        Creation is protected by ``_FILE_LOCK`` to avoid two threads attempting to
-        create/write the header at the same time.
-    """
-    os.makedirs(folder, exist_ok=True)
-    filename = f"nmap_results_{ts.strftime('%Y-%m-%d_%H-%M-%S')}.csv"
-    path = os.path.join(folder, filename)
+def _write_scan_csv_atomically(
+    results: List[ScanResult],
+    output_folder: str,
+    script_start_time: datetime,
+) -> str:
+    """Publish a complete scan CSV atomically after a successful scan."""
+    os.makedirs(output_folder, exist_ok=True)
+    filename = f"nmap_results_{script_start_time.strftime('%Y-%m-%d_%H-%M-%S')}.csv"
+    output_path = os.path.join(output_folder, filename)
+    temp_path: str | None = None
 
     with _FILE_LOCK:
-        if not os.path.exists(path):
-            with open(path, "w", newline="", encoding="utf-8") as f:
-                csv.DictWriter(f, fieldnames=OUTPUT_FIELDNAMES).writeheader()
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                newline="",
+                encoding="utf-8",
+                dir=output_folder,
+                prefix=f".{filename}.",
+                suffix=".tmp",
+                delete=False,
+            ) as f:
+                temp_path = f.name
+                writer = csv.DictWriter(f, fieldnames=OUTPUT_FIELDNAMES)
+                writer.writeheader()
+                writer.writerows(
+                    {
+                        "address": result.address,
+                        "dns_name": result.dns_name or "",
+                        "status": result.status,
+                        "tags": result.tags,
+                        "tenant": result.tenant,
+                        "VRF": result.VRF,
+                        "scantime": result.scantime,
+                    }
+                    for result in results
+                )
+                f.flush()
+                os.fsync(f.fileno())
 
-    return path
+            os.replace(temp_path, output_path)
+            temp_path = None
+        except Exception:
+            if temp_path and os.path.exists(temp_path):
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    logger.warning("Failed to remove temporary scan CSV %s", temp_path, exc_info=True)
+            raise
+
+    return output_path
 
 
 def _parse_nmap_report_line(
@@ -207,7 +235,7 @@ def run_nmap_on_prefix(
     output_folder: str,
     remove_from_input: bool = False,  # kept for backward compatibility
 ) -> Tuple[List[ScanResult], bool]:
-    """Run an Nmap ping scan on a prefix and append results to CSV.
+    """Run an Nmap ping scan on a prefix and publish results only on success.
 
     Args:
         prefix: Target CIDR (e.g. ``192.0.2.0/24``).
@@ -242,7 +270,6 @@ def run_nmap_on_prefix(
     enable_dns, enable_scantime = _read_scan_options()
 
     _ensure_prefix_info(output_folder, prefix)
-    csv_path = _ensure_scan_csv(output_folder, script_start_time)
 
     cmd = [
         "nmap",
@@ -256,41 +283,41 @@ def run_nmap_on_prefix(
         prefix,
     ]
 
+    proc = None
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         stdout, stderr = proc.communicate(timeout=NMAP_TIMEOUT_SECONDS)
 
-        if proc.returncode not in (0, None) and stderr:
-            logger.warning("nmap returned code %s for %s. stderr=%s", proc.returncode, prefix, stderr.strip())
+        if proc.returncode != 0:
+            logger.error(
+                "nmap failed for %s with exit code %s. stderr=%s",
+                prefix,
+                proc.returncode,
+                stderr.strip(),
+            )
+            return [], False
 
         results: List[ScanResult] = []
         for line in stdout.splitlines():
             if line.startswith("Nmap scan report for "):
-                r = _parse_nmap_report_line(line, prefix, tenant, VRF, enable_scantime)
-                if r:
-                    results.append(r)
+                result = _parse_nmap_report_line(line, prefix, tenant, VRF, enable_scantime)
+                if result:
+                    results.append(result)
 
-        # Append results to the scan CSV. File writes are protected by the lock.
-        with _FILE_LOCK:
-            with open(csv_path, "a", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=OUTPUT_FIELDNAMES)
-                for r in results:
-                    writer.writerow(
-                        {
-                            "address": r.address,
-                            "dns_name": r.dns_name or "",
-                            "status": r.status,
-                            "tags": r.tags,
-                            "tenant": r.tenant,
-                            "VRF": r.VRF,
-                            "scantime": r.scantime,
-                        }
-                    )
-
+        _write_scan_csv_atomically(results, output_folder, script_start_time)
         return results, True
 
     except subprocess.TimeoutExpired:
         logger.error("nmap timed out after %ss for prefix %s", NMAP_TIMEOUT_SECONDS, prefix, exc_info=True)
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                logger.warning("Failed to kill timed-out nmap process for %s", prefix, exc_info=True)
+            try:
+                proc.communicate()
+            except Exception:
+                logger.warning("Failed to reap timed-out nmap process for %s", prefix, exc_info=True)
         return [], False
     except FileNotFoundError:
         logger.error("nmap binary not found on PATH; cannot scan prefix %s", prefix, exc_info=True)
